@@ -1,4 +1,5 @@
 import type {
+  AuthStatus,
   SesConfig,
   SesAccountStatus,
   SesIdentity,
@@ -11,7 +12,7 @@ import type {
 } from '../types/ses';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, options);
+  const res = await fetch(url, { credentials: 'include', ...options });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
@@ -20,9 +21,24 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+
+  login: (password: string) =>
+    request<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    }),
+
+  logout: () =>
+    request<{ ok: boolean; authenticated: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
   getConfig: () => request<SesConfig>('/api/config'),
 
   updateConfig: (body: {
+    mode?: 'platform' | 'byok' | 'simulation';
     region?: string;
     accessKeyId?: string;
     secretAccessKey?: string;

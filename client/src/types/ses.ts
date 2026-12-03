@@ -1,4 +1,16 @@
+export type AccessMode = 'platform' | 'byok' | 'simulation';
+
+export interface AuthStatus {
+  passwordRequired: boolean;
+  authenticated: boolean;
+  credentialsLocked: boolean;
+  platformAvailable?: boolean;
+  modeChosen?: boolean;
+  activeMode?: AccessMode;
+}
+
 export interface SesConfig {
+  mode?: AccessMode;
   region: string;
   accessKeyIdMasked: string;
   hasSecret: boolean;
@@ -6,10 +18,14 @@ export interface SesConfig {
   defaultFrom: string;
   simulationMode: boolean;
   hasCredentials: boolean;
+  credentialsLocked?: boolean;
+  platformAvailable?: boolean;
+  passwordRequired?: boolean;
+  platformAuthenticated?: boolean;
 }
 
 export interface SesAccountStatus {
-  mode: 'simulation' | 'live';
+  mode: 'simulation' | 'live' | 'platform' | 'byok';
   region: string;
   sendingEnabled: boolean;
   productionAccessEnabled: boolean;
@@ -67,7 +83,7 @@ export interface BulkRecipient {
 export interface SendHistoryEntry {
   id: string;
   timestamp: string;
-  mode: 'simulation' | 'live';
+  mode: string;
   type: 'single' | 'test' | 'bulk';
   status: string;
   messageId?: string;

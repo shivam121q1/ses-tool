@@ -10,8 +10,11 @@ import {
   AlertCircle,
   Info,
   X,
+  Lock,
+  LogOut,
 } from 'lucide-react';
 import type {
+  AuthStatus,
   CloudTemplateMeta,
   LocalTemplate,
   SendHistoryEntry,
@@ -25,6 +28,7 @@ import { TemplatesView } from './components/TemplatesView';
 import { IdentitiesView } from './components/IdentitiesView';
 import { HistoryView } from './components/HistoryView';
 import { SettingsModal } from './components/SettingsModal';
+import { LoginGate } from './components/LoginGate';
 
 type NavTab = 'composer' | 'templates' | 'identities' | 'history';
 
@@ -59,6 +63,7 @@ const DEFAULT_DRAFT: ComposerDraft = {
 };
 
 export function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('composer');
   const [config, setConfig] = useState<SesConfig>({
     region: 'us-east-1',
@@ -113,35 +118,51 @@ export function App() {
     setHistory(res.history);
   }, []);
 
+  const loadDashboardData = useCallback(async () => {
+    const cfg = await api.getConfig();
+    setConfig(cfg);
+    const [localList] = await Promise.all([
+      refreshTemplates(),
+      refreshAccountAndIdentities(),
+      refreshHistory(),
+    ]);
+
+    setDraft((prev) => {
+      if (prev.html) return prev;
+      const first = localList[0];
+      if (!first) return prev;
+      return {
+        ...prev,
+        templateId: first.id,
+        templateName: first.name,
+        from: cfg.defaultFrom || prev.from,
+        subject: first.subject,
+        html: first.html,
+        text: first.text,
+        variables: { ...(first.sampleData || {}) },
+      };
+    });
+  }, [refreshAccountAndIdentities, refreshHistory, refreshTemplates]);
+
   const bootstrap = useCallback(async () => {
     try {
-      const cfg = await api.getConfig();
-      setConfig(cfg);
-      const [localList] = await Promise.all([
-        refreshTemplates(),
-        refreshAccountAndIdentities(),
-        refreshHistory(),
-      ]);
-
-      setDraft((prev) => {
-        if (prev.html) return prev;
-        const first = localList[0];
-        if (!first) return prev;
-        return {
-          ...prev,
-          templateId: first.id,
-          templateName: first.name,
-          from: cfg.defaultFrom || prev.from,
-          subject: first.subject,
-          html: first.html,
-          text: first.text,
-          variables: { ...(first.sampleData || {}) },
-        };
-      });
+      const auth = await api.getAuthStatus();
+      setAuthStatus(auth);
+      if (auth.passwordRequired && !auth.modeChosen && !auth.authenticated) {
+        return;
+      }
+      await loadDashboardData();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to initialize SES Studio');
     }
-  }, [notify, refreshAccountAndIdentities, refreshHistory, refreshTemplates]);
+  }, [loadDashboardData, notify]);
+
+  const handleLogout = async () => {
+    await api.logout();
+    setAuthStatus((prev) =>
+      prev ? { ...prev, authenticated: false, modeChosen: false } : prev
+    );
+  };
 
   useEffect(() => {
     bootstrap();
@@ -229,6 +250,26 @@ export function App() {
     },
   ];
 
+  if (authStatus === null) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
+        Loading Amazon SES Studio...
+      </div>
+    );
+  }
+
+  if (authStatus.passwordRequired && !authStatus.modeChosen && !authStatus.authenticated) {
+    return (
+      <LoginGate
+        onSuccess={async () => {
+          const nextAuth = await api.getAuthStatus();
+          setAuthStatus(nextAuth);
+          await loadDashboardData();
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       {/* Top Header */}
@@ -286,22 +327,41 @@ export function App() {
               className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
                 config.simulationMode
                   ? 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                  : config.mode === 'byok'
+                    ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
               }`}
             >
               {config.simulationMode ? (
                 <>
                   <FlaskConical className="w-3.5 h-3.5" />
-                  Simulation Mode ({config.region})
+                  Simulation ({config.region})
+                </>
+              ) : config.mode === 'byok' ? (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
+                  My AWS Key ({config.region})
                 </>
               ) : (
                 <>
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  Live SES ({config.region})
+                  <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                  Platform SES ({config.region})
                 </>
               )}
               <Settings className="w-3.5 h-3.5 opacity-70" />
             </button>
+
+            {authStatus.passwordRequired && authStatus.authenticated && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                title="Sign out of Platform AWS"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 border border-slate-200"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Sign Out
+              </button>
+            )}
           </div>
         </div>
 
@@ -384,6 +444,8 @@ export function App() {
           onClose={() => setShowSettings(false)}
           onSaved={async (updated) => {
             setConfig(updated);
+            const nextAuth = await api.getAuthStatus();
+            setAuthStatus(nextAuth);
             await Promise.all([refreshAccountAndIdentities(), refreshTemplates()]);
           }}
         />

@@ -30,24 +30,20 @@ test('API routes respond correctly in simulation mode', async () => {
   const baseUrl = `http://127.0.0.1:${port}/api`;
 
   try {
-    // Health check
     const healthRes = await fetch(`${baseUrl}/health`);
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json();
     assert.equal(health.ok, true);
 
-    // Account status in simulation mode
     const accRes = await fetch(`${baseUrl}/account`);
     assert.equal(accRes.status, 200);
     const acc = await accRes.json();
     assert.equal(acc.mode, 'simulation');
 
-    // Local templates seeded
     const tplRes = await fetch(`${baseUrl}/templates/local`);
     const tplData = await tplRes.json();
     assert.ok(Array.isArray(tplData.templates) && tplData.templates.length >= 3);
 
-    // Send simulated email with dynamic variables
     const sendRes = await fetch(`${baseUrl}/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -67,6 +63,82 @@ test('API routes respond correctly in simulation mode', async () => {
     assert.equal(sendJson.log.subject, 'Hello Alex');
     assert.equal(sendJson.log.renderedHtml, '<p>Welcome Alex to SES Studio</p>');
   } finally {
+    server.close();
+  }
+});
+
+test('Platform AWS mode requires password while BYOK mode works with user own keys', async () => {
+  const prevPassword = process.env.APP_ACCESS_PASSWORD;
+  const prevLocked = process.env.LOCK_AWS_CREDENTIALS;
+  process.env.APP_ACCESS_PASSWORD = 'super-secret-pass';
+  process.env.LOCK_AWS_CREDENTIALS = 'true';
+
+  const app = createApp();
+  const server = app.listen(0);
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/api`;
+
+  try {
+    const statusBefore = await (await fetch(`${baseUrl}/auth/status`)).json();
+    assert.equal(statusBefore.passwordRequired, true);
+    assert.equal(statusBefore.authenticated, false);
+
+    // Trying to switch to Platform AWS without password must fail with 401
+    const unauthPlatform = await fetch(`${baseUrl}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'platform' }),
+    });
+    assert.equal(unauthPlatform.status, 401);
+
+    // BYOK user does NOT need platform password — can configure their own key directly
+    const byokRes = await fetch(`${baseUrl}/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'byok',
+        region: 'ap-south-1',
+        accessKeyId: 'AKIAUSERBYOK123456',
+        secretAccessKey: 'user-secret-key',
+        defaultFrom: 'me@myuserdomain.com',
+      }),
+    });
+    assert.equal(byokRes.status, 200);
+    const byokJson = await byokRes.json();
+    assert.equal(byokJson.mode, 'byok');
+    assert.equal(byokJson.region, 'ap-south-1');
+    assert.equal(byokJson.hasCredentials, true);
+    assert.equal(byokJson.credentialsLocked, false);
+
+    // Platform password login unlocks Platform mode
+    const badLogin = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await fetch(`${baseUrl}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'super-secret-pass' }),
+    });
+    assert.equal(goodLogin.status, 200);
+    const cookies = goodLogin.headers.getSetCookie?.() || [goodLogin.headers.get('set-cookie')];
+    const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
+
+    const cfgRes = await fetch(`${baseUrl}/config`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = await cfgRes.json();
+    assert.equal(cfgJson.mode, 'platform');
+    assert.equal(cfgJson.credentialsLocked, true);
+  } finally {
+    if (prevPassword === undefined) delete process.env.APP_ACCESS_PASSWORD;
+    else process.env.APP_ACCESS_PASSWORD = prevPassword;
+    if (prevLocked === undefined) delete process.env.LOCK_AWS_CREDENTIALS;
+    else process.env.LOCK_AWS_CREDENTIALS = prevLocked;
     server.close();
   }
 });

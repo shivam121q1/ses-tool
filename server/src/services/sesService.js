@@ -20,17 +20,23 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderTemplate, generatePlainText } from './templateEngine.js';
 import { appendSendHistory } from '../config/store.js';
+import {
+  isCredentialsLocked,
+  isPasswordRequired,
+  isPlatformAuthenticated,
+  getExistingUserSession,
+  ensureUserSessionId,
+} from '../middleware/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ENV_PATH = path.resolve(__dirname, '../../../.env');
 
-const state = {
+const platformState = {
   region: process.env.AWS_REGION || 'us-east-1',
   accessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
   secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
   sessionToken: process.env.AWS_SESSION_TOKEN || '',
   defaultFrom: process.env.SES_DEFAULT_FROM || '',
-  simulationMode: !(process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY),
   client: null,
 };
 
@@ -70,33 +76,21 @@ const simulatedCloudTemplates = new Map([
   ],
 ]);
 
-function hasCredentials() {
-  return Boolean(state.accessKeyId && state.secretAccessKey);
+export function hasPlatformCredentials() {
+  return Boolean(
+    (process.env.AWS_ACCESS_KEY_ID || platformState.accessKeyId) &&
+      (process.env.AWS_SECRET_ACCESS_KEY || platformState.secretAccessKey)
+  );
 }
 
-function getClient() {
-  if (state.simulationMode) {
-    throw new Error('Cannot instantiate live SESv2Client while in Simulation Mode.');
-  }
-  if (!hasCredentials()) {
-    throw new Error(
-      'AWS credentials are not configured. Open Connection Settings to enter your AWS Access Key ID & Secret Access Key, or enable Simulation Mode.'
-    );
-  }
-  if (!state.client) {
-    const credentials = {
-      accessKeyId: state.accessKeyId,
-      secretAccessKey: state.secretAccessKey,
-    };
-    if (state.sessionToken) {
-      credentials.sessionToken = state.sessionToken;
-    }
-    state.client = new SESv2Client({
-      region: state.region,
-      credentials,
-    });
-  }
-  return state.client;
+function getPlatformCreds() {
+  return {
+    region: platformState.region || process.env.AWS_REGION || 'us-east-1',
+    accessKeyId: platformState.accessKeyId || process.env.AWS_ACCESS_KEY_ID || '',
+    secretAccessKey: platformState.secretAccessKey || process.env.AWS_SECRET_ACCESS_KEY || '',
+    sessionToken: platformState.sessionToken || process.env.AWS_SESSION_TOKEN || '',
+    defaultFrom: platformState.defaultFrom || process.env.SES_DEFAULT_FROM || '',
+  };
 }
 
 function maskKey(key) {
@@ -105,62 +99,264 @@ function maskKey(key) {
   return `${key.slice(0, 4)}••••${key.slice(-4)}`;
 }
 
-export function getConfig() {
+/**
+ * Resolve effective execution context ('platform' | 'byok' | 'simulation') for a request.
+ */
+export function resolveContext(req) {
+  const userSession = getExistingUserSession(req);
+  const platformAuthed = isPlatformAuthenticated(req);
+  const passwordReq = isPasswordRequired();
+  const hasPlatformKeys = hasPlatformCredentials();
+
+  let mode = userSession?.mode;
+  if (!mode) {
+    if (passwordReq) {
+      mode = platformAuthed ? 'platform' : 'simulation';
+    } else {
+      mode = hasPlatformKeys ? 'platform' : 'simulation';
+    }
+  }
+
   return {
-    region: state.region,
-    accessKeyIdMasked: maskKey(state.accessKeyId),
-    hasSecret: Boolean(state.secretAccessKey),
-    hasSessionToken: Boolean(state.sessionToken),
-    defaultFrom: state.defaultFrom,
-    simulationMode: state.simulationMode,
-    hasCredentials: hasCredentials(),
+    mode,
+    modeChosen: Boolean(userSession?.mode) || !passwordReq || platformAuthed,
+    platformAuthed,
+    passwordRequired: passwordReq,
+    byok: userSession?.byok || null,
   };
 }
 
-export async function updateConfig(updates) {
-  if (typeof updates.region === 'string' && updates.region.trim()) {
-    state.region = updates.region.trim();
+function assertPlatformAuthorized(ctx) {
+  if (ctx.mode === 'platform' && ctx.passwordRequired && !ctx.platformAuthed) {
+    const err = new Error('Platform AWS SES requires the platform access password.');
+    err.statusCode = 401;
+    err.code = 'UNAUTHORIZED';
+    throw err;
   }
-  if (typeof updates.accessKeyId === 'string') {
-    state.accessKeyId = updates.accessKeyId.trim();
-  }
-  if (typeof updates.secretAccessKey === 'string' && updates.secretAccessKey.trim() !== '') {
-    state.secretAccessKey = updates.secretAccessKey.trim();
-  }
-  if (typeof updates.sessionToken === 'string') {
-    state.sessionToken = updates.sessionToken.trim();
-  }
-  if (typeof updates.defaultFrom === 'string') {
-    state.defaultFrom = updates.defaultFrom.trim();
-  }
-  if (typeof updates.simulationMode === 'boolean') {
-    state.simulationMode = updates.simulationMode;
-  } else if (hasCredentials() && updates.simulationMode === undefined) {
-    // Keep current simulationMode unless user passed it explicitly
-  }
-
-  state.client = null;
-
-  if (updates.saveToEnv) {
-    const lines = [
-      `AWS_REGION=${state.region}`,
-      `AWS_ACCESS_KEY_ID=${state.accessKeyId}`,
-      `AWS_SECRET_ACCESS_KEY=${state.secretAccessKey}`,
-      `AWS_SESSION_TOKEN=${state.sessionToken}`,
-      `SES_DEFAULT_FROM=${state.defaultFrom}`,
-      `PORT=${process.env.PORT || 4000}`,
-    ];
-    await fs.writeFile(ENV_PATH, lines.join('\n') + '\n', 'utf8');
-  }
-
-  return getConfig();
 }
 
-export async function getAccountStatus() {
-  if (state.simulationMode) {
+function getClient(ctx) {
+  if (ctx.mode === 'simulation') {
+    throw new Error('Cannot instantiate live SESv2Client while in Simulation Mode.');
+  }
+
+  if (ctx.mode === 'byok') {
+    const byok = ctx.byok;
+    if (!byok || !byok.accessKeyId || !byok.secretAccessKey) {
+      const err = new Error(
+        'Your AWS SES keys are not configured for BYOK Mode. Open Connection Settings and enter your AWS Access Key ID & Secret Access Key.'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!byok.client) {
+      const credentials = {
+        accessKeyId: byok.accessKeyId,
+        secretAccessKey: byok.secretAccessKey,
+      };
+      if (byok.sessionToken) credentials.sessionToken = byok.sessionToken;
+      byok.client = new SESv2Client({
+        region: byok.region || 'us-east-1',
+        credentials,
+      });
+    }
+    return {
+      client: byok.client,
+      region: byok.region || 'us-east-1',
+      defaultFrom: byok.defaultFrom || '',
+    };
+  }
+
+  // Platform mode
+  assertPlatformAuthorized(ctx);
+  const creds = getPlatformCreds();
+  if (!creds.accessKeyId || !creds.secretAccessKey) {
+    throw new Error(
+      'Platform AWS credentials are not configured on the server. Add AWS keys in .env or switch to Bring Your Own Key (BYOK) / Simulation Mode.'
+    );
+  }
+  if (!platformState.client) {
+    const credentials = {
+      accessKeyId: creds.accessKeyId,
+      secretAccessKey: creds.secretAccessKey,
+    };
+    if (creds.sessionToken) credentials.sessionToken = creds.sessionToken;
+    platformState.client = new SESv2Client({
+      region: creds.region,
+      credentials,
+    });
+  }
+  return {
+    client: platformState.client,
+    region: creds.region,
+    defaultFrom: creds.defaultFrom,
+  };
+}
+
+export function getConfig(ctx) {
+  const platformCreds = getPlatformCreds();
+  const locked = isCredentialsLocked() || ctx.passwordRequired;
+
+  if (ctx.mode === 'byok') {
+    const byok = ctx.byok || {};
+    return {
+      mode: 'byok',
+      region: byok.region || 'us-east-1',
+      accessKeyIdMasked: maskKey(byok.accessKeyId),
+      hasSecret: Boolean(byok.secretAccessKey),
+      hasSessionToken: Boolean(byok.sessionToken),
+      defaultFrom: byok.defaultFrom || '',
+      simulationMode: false,
+      hasCredentials: Boolean(byok.accessKeyId && byok.secretAccessKey),
+      credentialsLocked: false,
+      platformAvailable: hasPlatformCredentials(),
+      passwordRequired: ctx.passwordRequired,
+      platformAuthenticated: ctx.platformAuthed,
+    };
+  }
+
+  if (ctx.mode === 'simulation') {
     return {
       mode: 'simulation',
-      region: state.region,
+      region: ctx.byok?.region || platformCreds.region,
+      accessKeyIdMasked: '',
+      hasSecret: false,
+      hasSessionToken: false,
+      defaultFrom: ctx.byok?.defaultFrom || '',
+      simulationMode: true,
+      hasCredentials: false,
+      credentialsLocked: false,
+      platformAvailable: hasPlatformCredentials(),
+      passwordRequired: ctx.passwordRequired,
+      platformAuthenticated: ctx.platformAuthed,
+    };
+  }
+
+  // Platform mode
+  const hidePlatformKey = locked;
+  return {
+    mode: 'platform',
+    region: platformCreds.region,
+    accessKeyIdMasked: hidePlatformKey
+      ? hasPlatformCredentials()
+        ? 'Managed by Platform'
+        : ''
+      : maskKey(platformCreds.accessKeyId),
+    hasSecret: Boolean(platformCreds.secretAccessKey),
+    hasSessionToken: Boolean(platformCreds.sessionToken),
+    defaultFrom: platformCreds.defaultFrom,
+    simulationMode: false,
+    hasCredentials: hasPlatformCredentials(),
+    credentialsLocked: locked,
+    platformAvailable: hasPlatformCredentials(),
+    passwordRequired: ctx.passwordRequired,
+    platformAuthenticated: ctx.platformAuthed,
+  };
+}
+
+export async function updateConfig(req, res, updates = {}) {
+  const { session } = ensureUserSessionId(req, res);
+  const requestedMode =
+    updates.mode ||
+    (updates.simulationMode === true
+      ? 'simulation'
+      : updates.accessKeyId || updates.secretAccessKey
+        ? 'byok'
+        : session.mode || (isPasswordRequired() ? 'simulation' : 'platform'));
+
+  if (requestedMode === 'simulation') {
+    session.mode = 'simulation';
+    if (typeof updates.region === 'string' && updates.region.trim()) {
+      session.byok.region = updates.region.trim();
+    }
+    if (typeof updates.defaultFrom === 'string') {
+      session.byok.defaultFrom = updates.defaultFrom.trim();
+    }
+    return getConfig(resolveContext(req));
+  }
+
+  if (requestedMode === 'byok') {
+    session.mode = 'byok';
+    if (typeof updates.region === 'string' && updates.region.trim()) {
+      session.byok.region = updates.region.trim();
+    }
+    if (typeof updates.accessKeyId === 'string' && updates.accessKeyId.trim()) {
+      session.byok.accessKeyId = updates.accessKeyId.trim();
+    }
+    if (typeof updates.secretAccessKey === 'string' && updates.secretAccessKey.trim()) {
+      session.byok.secretAccessKey = updates.secretAccessKey.trim();
+    }
+    if (typeof updates.sessionToken === 'string') {
+      session.byok.sessionToken = updates.sessionToken.trim();
+    }
+    if (typeof updates.defaultFrom === 'string') {
+      session.byok.defaultFrom = updates.defaultFrom.trim();
+    }
+    session.byok.client = null;
+    return getConfig(resolveContext(req));
+  }
+
+  // requestedMode === 'platform'
+  if (isPasswordRequired() && !isPlatformAuthenticated(req)) {
+    const err = new Error('Platform AWS SES requires entering the platform password first.');
+    err.statusCode = 401;
+    throw err;
+  }
+
+  session.mode = 'platform';
+
+  // Only allow editing server .env platform credentials when unlocked and no password lock
+  const wantsEditPlatformKeys = Boolean(
+    updates.accessKeyId || updates.secretAccessKey || updates.saveToEnv
+  );
+  if (wantsEditPlatformKeys) {
+    if (isCredentialsLocked() || isPasswordRequired()) {
+      const err = new Error(
+        'Platform AWS credentials are locked by the administrator. Switch to BYOK Mode to use your own AWS keys.'
+      );
+      err.statusCode = 403;
+      throw err;
+    }
+    if (typeof updates.region === 'string' && updates.region.trim()) {
+      platformState.region = updates.region.trim();
+    }
+    if (typeof updates.accessKeyId === 'string' && updates.accessKeyId.trim()) {
+      platformState.accessKeyId = updates.accessKeyId.trim();
+    }
+    if (typeof updates.secretAccessKey === 'string' && updates.secretAccessKey.trim()) {
+      platformState.secretAccessKey = updates.secretAccessKey.trim();
+    }
+    if (typeof updates.sessionToken === 'string') {
+      platformState.sessionToken = updates.sessionToken.trim();
+    }
+    if (typeof updates.defaultFrom === 'string') {
+      platformState.defaultFrom = updates.defaultFrom.trim();
+    }
+    platformState.client = null;
+
+    if (updates.saveToEnv) {
+      const lines = [
+        `AWS_REGION=${platformState.region}`,
+        `AWS_ACCESS_KEY_ID=${platformState.accessKeyId}`,
+        `AWS_SECRET_ACCESS_KEY=${platformState.secretAccessKey}`,
+        `AWS_SESSION_TOKEN=${platformState.sessionToken}`,
+        `SES_DEFAULT_FROM=${platformState.defaultFrom}`,
+        `APP_ACCESS_PASSWORD=${process.env.APP_ACCESS_PASSWORD || ''}`,
+        `LOCK_AWS_CREDENTIALS=${process.env.LOCK_AWS_CREDENTIALS || 'false'}`,
+        `PORT=${process.env.PORT || 4000}`,
+      ];
+      await fs.writeFile(ENV_PATH, lines.join('\n') + '\n', 'utf8');
+    }
+  }
+
+  return getConfig(resolveContext(req));
+}
+
+export async function getAccountStatus(ctx) {
+  if (ctx.mode === 'simulation') {
+    return {
+      mode: 'simulation',
+      region: ctx.byok?.region || platformState.region,
       sendingEnabled: true,
       productionAccessEnabled: false,
       enforcementStatus: 'HEALTHY',
@@ -169,15 +365,15 @@ export async function getAccountStatus() {
         maxSendRate: 14,
         sentLast24Hours: 128,
       },
-      message: 'Running in Local Simulation Mode. Toggle Live AWS SES in Connection Settings when ready.',
+      message: 'Running in Local Simulation Mode.',
     };
   }
 
-  const client = getClient();
+  const { client, region } = getClient(ctx);
   const data = await client.send(new GetAccountCommand({}));
   return {
-    mode: 'live',
-    region: state.region,
+    mode: ctx.mode,
+    region,
     sendingEnabled: Boolean(data.SendingEnabled),
     productionAccessEnabled: Boolean(data.ProductionAccessEnabled),
     enforcementStatus: data.EnforcementStatus || 'UNKNOWN',
@@ -189,12 +385,12 @@ export async function getAccountStatus() {
   };
 }
 
-export async function listIdentities() {
-  if (state.simulationMode) {
+export async function listIdentities(ctx) {
+  if (ctx.mode === 'simulation') {
     return simulatedIdentities;
   }
 
-  const client = getClient();
+  const { client } = getClient(ctx);
   const listRes = await client.send(new ListEmailIdentitiesCommand({ PageSize: 100 }));
   const items = listRes.EmailIdentities || [];
 
@@ -227,13 +423,13 @@ export async function listIdentities() {
   );
 }
 
-export async function createIdentity(emailIdentity) {
+export async function createIdentity(ctx, emailIdentity) {
   if (!emailIdentity?.trim()) {
     throw new Error('Email address or domain is required.');
   }
   const clean = emailIdentity.trim();
 
-  if (state.simulationMode) {
+  if (ctx.mode === 'simulation') {
     const exists = simulatedIdentities.some((i) => i.identityName === clean);
     if (!exists) {
       simulatedIdentities.unshift({
@@ -252,7 +448,7 @@ export async function createIdentity(emailIdentity) {
     };
   }
 
-  const client = getClient();
+  const { client } = getClient(ctx);
   const res = await client.send(new CreateEmailIdentityCommand({ EmailIdentity: clean }));
   return {
     identityName: clean,
@@ -262,34 +458,34 @@ export async function createIdentity(emailIdentity) {
   };
 }
 
-export async function deleteIdentity(emailIdentity) {
-  if (state.simulationMode) {
+export async function deleteIdentity(ctx, emailIdentity) {
+  if (ctx.mode === 'simulation') {
     const idx = simulatedIdentities.findIndex((i) => i.identityName === emailIdentity);
     if (idx >= 0) simulatedIdentities.splice(idx, 1);
     return { deleted: true };
   }
-  const client = getClient();
+  const { client } = getClient(ctx);
   await client.send(new DeleteEmailIdentityCommand({ EmailIdentity: emailIdentity }));
   return { deleted: true };
 }
 
-export async function listConfigurationSets() {
-  if (state.simulationMode) {
+export async function listConfigurationSets(ctx) {
+  if (ctx.mode === 'simulation') {
     return ['default-tracking-set', 'transactional-events'];
   }
-  const client = getClient();
+  const { client } = getClient(ctx);
   const res = await client.send(new ListConfigurationSetsCommand({ PageSize: 100 }));
   return res.ConfigurationSets || [];
 }
 
-export async function listCloudTemplates() {
-  if (state.simulationMode) {
+export async function listCloudTemplates(ctx) {
+  if (ctx.mode === 'simulation') {
     return Array.from(simulatedCloudTemplates.values()).map((t) => ({
       templateName: t.templateName,
       createdTimestamp: new Date().toISOString(),
     }));
   }
-  const client = getClient();
+  const { client } = getClient(ctx);
   const res = await client.send(new ListEmailTemplatesCommand({ PageSize: 100 }));
   return (res.TemplatesMetadata || []).map((t) => ({
     templateName: t.TemplateName,
@@ -297,13 +493,13 @@ export async function listCloudTemplates() {
   }));
 }
 
-export async function getCloudTemplate(templateName) {
-  if (state.simulationMode) {
+export async function getCloudTemplate(ctx, templateName) {
+  if (ctx.mode === 'simulation') {
     const tpl = simulatedCloudTemplates.get(templateName);
     if (!tpl) throw new Error(`Simulated template "${templateName}" not found.`);
     return tpl;
   }
-  const client = getClient();
+  const { client } = getClient(ctx);
   const res = await client.send(new GetEmailTemplateCommand({ TemplateName: templateName }));
   return {
     templateName: res.TemplateName,
@@ -313,11 +509,14 @@ export async function getCloudTemplate(templateName) {
   };
 }
 
-export async function saveCloudTemplate({ templateName, subject, html, text, updateIfExists = true }) {
+export async function saveCloudTemplate(
+  ctx,
+  { templateName, subject, html, text, updateIfExists = true }
+) {
   if (!templateName?.trim()) throw new Error('SES Template Name is required.');
   const cleanName = templateName.trim();
 
-  if (state.simulationMode) {
+  if (ctx.mode === 'simulation') {
     simulatedCloudTemplates.set(cleanName, {
       templateName: cleanName,
       subject: subject || '',
@@ -327,7 +526,7 @@ export async function saveCloudTemplate({ templateName, subject, html, text, upd
     return { templateName: cleanName, simulated: true };
   }
 
-  const client = getClient();
+  const { client } = getClient(ctx);
   const payload = {
     TemplateName: cleanName,
     TemplateContent: {
@@ -349,12 +548,12 @@ export async function saveCloudTemplate({ templateName, subject, html, text, upd
   }
 }
 
-export async function deleteCloudTemplate(templateName) {
-  if (state.simulationMode) {
+export async function deleteCloudTemplate(ctx, templateName) {
+  if (ctx.mode === 'simulation') {
     simulatedCloudTemplates.delete(templateName);
     return { deleted: true };
   }
-  const client = getClient();
+  const { client } = getClient(ctx);
   await client.send(new DeleteEmailTemplateCommand({ TemplateName: templateName }));
   return { deleted: true };
 }
@@ -393,8 +592,15 @@ function normalizeAddresses(val) {
     .filter(Boolean);
 }
 
-export async function sendSingleEmail(payload) {
-  const from = (payload.from || state.defaultFrom || '').trim();
+export async function sendSingleEmail(ctx, payload) {
+  const defaultFrom =
+    ctx.mode === 'byok'
+      ? ctx.byok?.defaultFrom
+      : ctx.mode === 'platform'
+        ? getPlatformCreds().defaultFrom
+        : ctx.byok?.defaultFrom;
+
+  const from = (payload.from || defaultFrom || '').trim();
   const to = normalizeAddresses(payload.to);
   const cc = normalizeAddresses(payload.cc);
   const bcc = normalizeAddresses(payload.bcc);
@@ -428,7 +634,7 @@ export async function sendSingleEmail(payload) {
     throw new Error('Email body (HTML or Text) cannot be empty.');
   }
 
-  if (state.simulationMode) {
+  if (ctx.mode === 'simulation') {
     const fakeId = `sim-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const log = await appendSendHistory({
       mode: 'simulation',
@@ -453,7 +659,7 @@ export async function sendSingleEmail(payload) {
   }
 
   try {
-    const client = getClient();
+    const { client } = getClient(ctx);
     let command;
 
     if (useCloudTemplate) {
@@ -525,7 +731,7 @@ export async function sendSingleEmail(payload) {
 
     const res = await client.send(command);
     const log = await appendSendHistory({
-      mode: 'live',
+      mode: ctx.mode,
       type: payload.isTest ? 'test' : 'single',
       status: 'SENT',
       messageId: res.MessageId,
@@ -546,7 +752,7 @@ export async function sendSingleEmail(payload) {
     };
   } catch (err) {
     await appendSendHistory({
-      mode: 'live',
+      mode: ctx.mode,
       type: payload.isTest ? 'test' : 'single',
       status: 'FAILED',
       error: err.message,
@@ -561,8 +767,15 @@ export async function sendSingleEmail(payload) {
   }
 }
 
-export async function sendBulkEmails(payload) {
-  const from = (payload.from || state.defaultFrom || '').trim();
+export async function sendBulkEmails(ctx, payload) {
+  const defaultFrom =
+    ctx.mode === 'byok'
+      ? ctx.byok?.defaultFrom
+      : ctx.mode === 'platform'
+        ? getPlatformCreds().defaultFrom
+        : ctx.byok?.defaultFrom;
+
+  const from = (payload.from || defaultFrom || '').trim();
   const replyTo = normalizeAddresses(payload.replyTo);
   const recipients = Array.isArray(payload.recipients) ? payload.recipients : [];
   const defaultVariables = payload.defaultVariables || {};
@@ -576,7 +789,7 @@ export async function sendBulkEmails(payload) {
   const useCloudTemplate = Boolean(payload.useCloudTemplate && payload.cloudTemplateName);
   const results = [];
 
-  if (state.simulationMode) {
+  if (ctx.mode === 'simulation') {
     for (const r of recipients) {
       const merged = { ...defaultVariables, ...(r.data || {}) };
       const msgId = `sim-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -599,13 +812,20 @@ export async function sendBulkEmails(payload) {
       bulkCount: results.length,
       results,
     });
-    return { ok: true, simulated: true, total: results.length, sent: results.length, failed: 0, results, log };
+    return {
+      ok: true,
+      simulated: true,
+      total: results.length,
+      sent: results.length,
+      failed: 0,
+      results,
+      log,
+    };
   }
 
-  const client = getClient();
+  const { client } = getClient(ctx);
 
   if (useCloudTemplate) {
-    // SESv2 SendBulkEmailCommand allows up to 50 destinations per call
     const CHUNK_SIZE = 50;
     for (let i = 0; i < recipients.length; i += CHUNK_SIZE) {
       const chunk = recipients.slice(i, i + CHUNK_SIZE);
@@ -640,7 +860,6 @@ export async function sendBulkEmails(payload) {
       });
     }
   } else {
-    // Dynamic HTML per recipient with controlled concurrency
     const CONCURRENCY = 5;
     for (let i = 0; i < recipients.length; i += CONCURRENCY) {
       const batch = recipients.slice(i, i + CONCURRENCY);
@@ -692,7 +911,7 @@ export async function sendBulkEmails(payload) {
   const sentCount = results.filter((r) => r.status === 'SENT').length;
   const failedCount = results.length - sentCount;
   const log = await appendSendHistory({
-    mode: 'live',
+    mode: ctx.mode,
     type: 'bulk',
     status: failedCount === 0 ? 'SENT' : sentCount > 0 ? 'PARTIAL' : 'FAILED',
     from,

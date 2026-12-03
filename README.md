@@ -46,8 +46,13 @@ This restores `node_modules/` for the root runner, the Express + AWS SESv2 backe
    - **Default From Address** *(optional)*
 4. Check **Save credentials to local `.env` file** if you want them persisted across restarts, then click **Save & Test Connection**.
 
-### Option B: Configure via `.env` file manually
-Copy `.env.example` to `.env` in the root folder and fill in your values:
+### Option B: Dual-Mode Hosting (Platform AWS with Password + Bring Your Own Key)
+When hosting this tool for others, you can support **both** workflows simultaneously:
+1. **Platform AWS Mode (Password-Protected):** Users enter `APP_ACCESS_PASSWORD` to send through **your** pre-configured AWS SES credentials (your keys stay hidden on the server and cannot be viewed or overwritten).
+2. **Use My Own Key / BYOK Mode (No Password Needed):** Any user can bring **their own** AWS Access Key ID, Secret Access Key, and Region — stored only for their browser session without needing the platform password or touching your AWS keys.
+3. **Simulation Mode (No Password / No Keys):** Local dry-run mode for testing templates and variables.
+
+Copy `.env.example` to `.env` in the root folder and configure:
 
 ```env
 AWS_REGION=us-east-1
@@ -55,10 +60,17 @@ AWS_ACCESS_KEY_ID=your_access_key_id
 AWS_SECRET_ACCESS_KEY=your_secret_access_key
 AWS_SESSION_TOKEN=
 SES_DEFAULT_FROM=no-reply@yourdomain.com
+
+# Password required to unlock "Platform AWS" mode (BYOK & Simulation remain open)
+APP_ACCESS_PASSWORD=choose-a-strong-password
+APP_AUTH_SECRET=optional-random-session-secret
+# Lock server platform AWS credentials so users cannot view or override them
+LOCK_AWS_CREDENTIALS=true
+
 PORT=4000
 ```
 
-> **Note:** Never upload your filled `.env` file publicly. Only `.env.example` should be shared.
+> **Note:** Never upload your filled `.env` file publicly. Only `.env.example` should be committed or shared.
 
 ### Minimum AWS IAM Permissions for Full Functionality
 Attach an IAM policy with these SESv2 permissions for the IAM user/role you connect:

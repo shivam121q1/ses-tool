@@ -1,6 +1,7 @@
 import express from 'express';
 import multer from 'multer';
 import {
+  resolveContext,
   getConfig,
   updateConfig,
   getAccountStatus,
@@ -14,6 +15,7 @@ import {
   deleteCloudTemplate,
   sendSingleEmail,
   sendBulkEmails,
+  hasPlatformCredentials,
 } from '../services/sesService.js';
 import {
   getLocalTemplates,
@@ -27,6 +29,16 @@ import {
   renderTemplate,
   generatePlainText,
 } from '../services/templateEngine.js';
+import {
+  clearPlatformSessionCookie,
+  createSessionToken,
+  ensureUserSessionId,
+  isCredentialsLocked,
+  isPasswordRequired,
+  isPlatformAuthenticated,
+  setPlatformSessionCookie,
+  verifyAccessPassword,
+} from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -41,27 +53,65 @@ const upload = multer({
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
-// Health & Config
+// Health & Auth Status
 router.get('/health', (_req, res) => {
   res.json({ ok: true, service: 'amazon-ses-studio', timestamp: new Date().toISOString() });
 });
 
-router.get('/config', (_req, res) => {
-  res.json(getConfig());
+router.get('/auth/status', (req, res) => {
+  const ctx = resolveContext(req);
+  res.json({
+    passwordRequired: isPasswordRequired(),
+    authenticated: isPlatformAuthenticated(req),
+    credentialsLocked: isCredentialsLocked() || isPasswordRequired(),
+    platformAvailable: hasPlatformCredentials(),
+    modeChosen: ctx.modeChosen,
+    activeMode: ctx.mode,
+  });
+});
+
+router.post('/auth/login', (req, res) => {
+  const password = req.body?.password || '';
+  if (!verifyAccessPassword(password)) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Incorrect platform password.',
+      code: 'INVALID_PASSWORD',
+    });
+  }
+  const token = createSessionToken();
+  setPlatformSessionCookie(res, token);
+  const { session } = ensureUserSessionId(req, res);
+  session.mode = 'platform';
+  return res.json({ ok: true, authenticated: true, activeMode: 'platform' });
+});
+
+router.post('/auth/logout', (req, res) => {
+  clearPlatformSessionCookie(res);
+  const { session } = ensureUserSessionId(req, res);
+  if (session.mode === 'platform') {
+    session.mode = null;
+  }
+  res.json({ ok: true, authenticated: false });
+});
+
+// Config (supports Platform, BYOK, and Simulation modes)
+router.get('/config', (req, res) => {
+  res.json(getConfig(resolveContext(req)));
 });
 
 router.post(
   '/config',
   asyncHandler(async (req, res) => {
-    const updated = await updateConfig(req.body || {});
+    const updated = await updateConfig(req, res, req.body || {});
     res.json(updated);
   })
 );
 
 router.get(
   '/account',
-  asyncHandler(async (_req, res) => {
-    const account = await getAccountStatus();
+  asyncHandler(async (req, res) => {
+    const account = await getAccountStatus(resolveContext(req));
     res.json(account);
   })
 );
@@ -69,8 +119,8 @@ router.get(
 // Identities
 router.get(
   '/identities',
-  asyncHandler(async (_req, res) => {
-    const identities = await listIdentities();
+  asyncHandler(async (req, res) => {
+    const identities = await listIdentities(resolveContext(req));
     res.json({ identities });
   })
 );
@@ -78,7 +128,7 @@ router.get(
 router.post(
   '/identities',
   asyncHandler(async (req, res) => {
-    const result = await createIdentity(req.body?.identity);
+    const result = await createIdentity(resolveContext(req), req.body?.identity);
     res.status(201).json(result);
   })
 );
@@ -86,7 +136,10 @@ router.post(
 router.delete(
   '/identities/:identity',
   asyncHandler(async (req, res) => {
-    const result = await deleteIdentity(decodeURIComponent(req.params.identity));
+    const result = await deleteIdentity(
+      resolveContext(req),
+      decodeURIComponent(req.params.identity)
+    );
     res.json(result);
   })
 );
@@ -94,13 +147,13 @@ router.delete(
 // Configuration Sets
 router.get(
   '/configuration-sets',
-  asyncHandler(async (_req, res) => {
-    const sets = await listConfigurationSets();
+  asyncHandler(async (req, res) => {
+    const sets = await listConfigurationSets(resolveContext(req));
     res.json({ configurationSets: sets });
   })
 );
 
-// Template Utilities (Extract variables, Live server preview, HTML -> Text)
+// Template Utilities
 router.post('/templates/preview', (req, res, next) => {
   try {
     const { subject = '', html = '', text = '', variables = {} } = req.body || {};
@@ -155,8 +208,8 @@ router.delete(
 // Amazon SES Cloud Templates
 router.get(
   '/templates/cloud',
-  asyncHandler(async (_req, res) => {
-    const templates = await listCloudTemplates();
+  asyncHandler(async (req, res) => {
+    const templates = await listCloudTemplates(resolveContext(req));
     res.json({ templates });
   })
 );
@@ -164,7 +217,10 @@ router.get(
 router.get(
   '/templates/cloud/:name',
   asyncHandler(async (req, res) => {
-    const template = await getCloudTemplate(decodeURIComponent(req.params.name));
+    const template = await getCloudTemplate(
+      resolveContext(req),
+      decodeURIComponent(req.params.name)
+    );
     res.json({ template });
   })
 );
@@ -172,7 +228,7 @@ router.get(
 router.post(
   '/templates/cloud',
   asyncHandler(async (req, res) => {
-    const result = await saveCloudTemplate(req.body || {});
+    const result = await saveCloudTemplate(resolveContext(req), req.body || {});
     res.status(201).json(result);
   })
 );
@@ -180,12 +236,15 @@ router.post(
 router.delete(
   '/templates/cloud/:name',
   asyncHandler(async (req, res) => {
-    const result = await deleteCloudTemplate(decodeURIComponent(req.params.name));
+    const result = await deleteCloudTemplate(
+      resolveContext(req),
+      decodeURIComponent(req.params.name)
+    );
     res.json(result);
   })
 );
 
-// Send Single Email (supports multipart attachments OR JSON)
+// Send Single Email
 router.post(
   '/send',
   upload.array('attachments', 10),
@@ -194,7 +253,7 @@ router.post(
     if (typeof payload.payload === 'string') {
       payload = JSON.parse(payload.payload);
     }
-    const result = await sendSingleEmail({
+    const result = await sendSingleEmail(resolveContext(req), {
       ...payload,
       attachments: req.files || [],
     });
@@ -206,7 +265,7 @@ router.post(
 router.post(
   '/send/bulk',
   asyncHandler(async (req, res) => {
-    const result = await sendBulkEmails(req.body || {});
+    const result = await sendBulkEmails(resolveContext(req), req.body || {});
     res.json(result);
   })
 );

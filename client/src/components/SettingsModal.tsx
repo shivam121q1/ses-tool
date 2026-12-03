@@ -1,6 +1,14 @@
 import { useState } from 'react';
-import { X, ShieldCheck, KeyRound, FlaskConical, CheckCircle2, AlertCircle } from 'lucide-react';
-import type { SesConfig } from '../types/ses';
+import {
+  X,
+  ShieldCheck,
+  KeyRound,
+  FlaskConical,
+  CheckCircle2,
+  AlertCircle,
+  Lock,
+} from 'lucide-react';
+import type { AccessMode, SesConfig } from '../types/ses';
 import { api } from '../lib/api';
 
 const AWS_SES_REGIONS = [
@@ -26,43 +34,61 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) {
+  const [mode, setMode] = useState<AccessMode>(
+    config.mode || (config.simulationMode ? 'simulation' : 'platform')
+  );
   const [region, setRegion] = useState(config.region || 'us-east-1');
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [sessionToken, setSessionToken] = useState('');
   const [defaultFrom, setDefaultFrom] = useState(config.defaultFrom || '');
-  const [simulationMode, setSimulationMode] = useState(config.simulationMode);
+  const [platformPassword, setPlatformPassword] = useState('');
   const [saveToEnv, setSaveToEnv] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const canEditPlatformKeys =
+    mode === 'platform' && !config.passwordRequired && !config.credentialsLocked;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setStatusMsg(null);
     try {
+      if (mode === 'platform' && config.passwordRequired && !config.platformAuthenticated) {
+        if (!platformPassword) {
+          throw new Error('Enter the Platform Access Password to use the Platform AWS account.');
+        }
+        await api.login(platformPassword);
+      }
+
       const updated = await api.updateConfig({
+        mode,
         region,
-        ...(accessKeyId.trim() ? { accessKeyId: accessKeyId.trim() } : {}),
-        ...(secretAccessKey.trim() ? { secretAccessKey: secretAccessKey.trim() } : {}),
-        ...(sessionToken.trim() ? { sessionToken: sessionToken.trim() } : {}),
-        defaultFrom,
-        simulationMode,
-        saveToEnv,
+        ...(mode === 'byok' || canEditPlatformKeys
+          ? {
+              ...(accessKeyId.trim() ? { accessKeyId: accessKeyId.trim() } : {}),
+              ...(secretAccessKey.trim() ? { secretAccessKey: secretAccessKey.trim() } : {}),
+              ...(sessionToken.trim() ? { sessionToken: sessionToken.trim() } : {}),
+              defaultFrom,
+            }
+          : {}),
+        ...(canEditPlatformKeys ? { saveToEnv } : {}),
       });
+
       const acc = await api.getAccount();
       setStatusMsg({
         type: 'ok',
         text:
           acc.mode === 'simulation'
-            ? 'Saved in Simulation Mode. All sends run locally without hitting AWS.'
-            : `Connected to Amazon SES (${acc.region})! Quota: ${acc.sendQuota.max24HourSend.toLocaleString()} emails/24h.`,
+            ? 'Switched to Simulation Mode. All sends run locally without hitting AWS.'
+            : `Connected (${mode === 'byok' ? 'Your Own AWS Key' : 'Platform AWS'} — ${acc.region})! Quota: ${acc.sendQuota.max24HourSend.toLocaleString()} emails/24h.`,
       });
       onSaved(updated);
     } catch (err) {
       setStatusMsg({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Failed to verify AWS SES connection.',
+        text: err instanceof Error ? err.message : 'Failed to update connection mode.',
       });
     } finally {
       setSaving(false);
@@ -75,7 +101,7 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50">
           <div className="flex items-center gap-2.5">
             <KeyRound className="w-5 h-5 text-amber-600" />
-            <h2 className="text-base font-semibold text-slate-900">Amazon SES Connection</h2>
+            <h2 className="text-base font-semibold text-slate-900">Amazon SES Connection Mode</h2>
           </div>
           <button
             type="button"
@@ -87,55 +113,117 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
         </div>
 
         <form onSubmit={handleSave} className="p-6 space-y-4">
-          {/* Mode Toggle */}
-          <div className="grid grid-cols-2 gap-2.5 p-1 bg-slate-100 rounded-xl">
+          {/* 3-Mode Switcher */}
+          <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl">
             <button
               type="button"
-              onClick={() => setSimulationMode(true)}
-              className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
-                simulationMode
+              onClick={() => {
+                setMode('simulation');
+                setStatusMsg(null);
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-xs font-semibold transition-all ${
+                mode === 'simulation'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <FlaskConical className="w-4 h-4 text-indigo-600" />
-              Simulation Mode
+              <FlaskConical className="w-3.5 h-3.5 text-indigo-600" />
+              Simulation
             </button>
             <button
               type="button"
-              onClick={() => setSimulationMode(false)}
-              className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold transition-all ${
-                !simulationMode
+              onClick={() => {
+                setMode('byok');
+                setStatusMsg(null);
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-xs font-semibold transition-all ${
+                mode === 'byok'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <ShieldCheck className="w-4 h-4 text-emerald-600" />
-              Live Amazon SES
+              <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+              My Own Key
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('platform');
+                setStatusMsg(null);
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-xs font-semibold transition-all ${
+                mode === 'platform'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              Platform AWS
             </button>
           </div>
 
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">AWS Region</label>
-            <select
-              value={region}
-              onChange={(e) => setRegion(e.target.value)}
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-            >
-              {AWS_SES_REGIONS.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          {mode === 'platform' && (
+            <div className="space-y-3">
+              {config.passwordRequired && !config.platformAuthenticated ? (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                    Enter the <strong>Platform Access Password</strong> to unlock and send via the
+                    server&apos;s pre-configured AWS SES credentials.
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Platform Access Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        value={platformPassword}
+                        onChange={(e) => setPlatformPassword(e.target.value)}
+                        placeholder="Enter platform password..."
+                        className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                  {config.credentialsLocked || config.passwordRequired
+                    ? `Platform AWS credentials are unlocked and managed by the server (${config.region}). Your session uses the owner's SES account without exposing secret keys.`
+                    : 'Using local server Platform AWS configuration.'}
+                </div>
+              )}
+            </div>
+          )}
 
-          {!simulationMode && (
+          {(mode === 'byok' || canEditPlatformKeys) && (
             <>
+              {mode === 'byok' && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  <strong>Bring Your Own Key (BYOK):</strong> Credentials entered here are stored
+                  only for your browser session and never modify the server&apos;s platform keys.
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">AWS Region</label>
+                <select
+                  value={region}
+                  onChange={(e) => setRegion(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                >
+                  {AWS_SES_REGIONS.map((r) => (
+                    <option key={r.value} value={r.value}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   AWS Access Key ID{' '}
-                  {config.accessKeyIdMasked && (
+                  {config.mode === mode && config.accessKeyIdMasked && (
                     <span className="font-normal text-slate-400">
                       (current: {config.accessKeyIdMasked})
                     </span>
@@ -145,23 +233,20 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
                   type="text"
                   value={accessKeyId}
                   onChange={(e) => setAccessKeyId(e.target.value)}
-                  placeholder={config.hasCredentials ? 'Leave blank to keep existing key' : 'AKIA...'}
+                  placeholder="AKIA..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  AWS Secret Access Key{' '}
-                  {config.hasSecret && (
-                    <span className="font-normal text-slate-400">(configured)</span>
-                  )}
+                  AWS Secret Access Key
                 </label>
                 <input
                   type="password"
                   value={secretAccessKey}
                   onChange={(e) => setSecretAccessKey(e.target.value)}
-                  placeholder={config.hasSecret ? 'Leave blank to keep existing secret' : 'Enter secret key'}
+                  placeholder="Enter secret key"
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
               </div>
@@ -179,30 +264,32 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
                 />
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Default Sender (From) Address
+                </label>
                 <input
-                  type="checkbox"
-                  checked={saveToEnv}
-                  onChange={(e) => setSaveToEnv(e.target.checked)}
-                  className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  type="text"
+                  value={defaultFrom}
+                  onChange={(e) => setDefaultFrom(e.target.value)}
+                  placeholder='e.g. "Acme Team <no-reply@yourdomain.com>"'
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
-                Save credentials to local <code className="bg-slate-100 px-1 rounded">.env</code> file
-              </label>
+              </div>
+
+              {canEditPlatformKeys && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={saveToEnv}
+                    onChange={(e) => setSaveToEnv(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  Save credentials to local <code className="bg-slate-100 px-1 rounded">.env</code> file
+                </label>
+              )}
             </>
           )}
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Default Sender (From) Address
-            </label>
-            <input
-              type="text"
-              value={defaultFrom}
-              onChange={(e) => setDefaultFrom(e.target.value)}
-              placeholder='e.g. "Acme Team <no-reply@yourdomain.com>"'
-              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
-            />
-          </div>
 
           {statusMsg && (
             <div
@@ -234,7 +321,7 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
               disabled={saving}
               className="px-4 py-2 text-sm font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50"
             >
-              {saving ? 'Verifying...' : 'Save & Test Connection'}
+              {saving ? 'Verifying...' : 'Apply & Test Connection'}
             </button>
           </div>
         </form>
