@@ -1,0 +1,16 @@
+{
+  "name": "amazon-ses-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-functionality Amazon SES Email Studio with dynamic HTML template editor, live preview, bulk personalization, SES cloud templates, and identity management.",
+  "scripts": {
+    "install:all": "npm install && npm --prefix server install && npm --prefix client install",
+    "dev": "concurrently -n \"API,WEB\" -c \"cyan,magenta\" \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix client run build",
+    "start": "node server/src/index.js",
+    "test": "npm --prefix server test"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
