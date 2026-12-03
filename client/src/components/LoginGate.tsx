@@ -43,6 +43,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [sessionToken, setSessionToken] = useState('');
   const [defaultFrom, setDefaultFrom] = useState('');
+  const [rememberInBrowser, setRememberInBrowser] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +79,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
         secretAccessKey: secretAccessKey.trim(),
         sessionToken: sessionToken.trim(),
         defaultFrom: defaultFrom.trim(),
+        rememberInBrowser,
       });
       await api.getAccount();
       await onSuccess();
@@ -222,8 +224,8 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
           {tab === 'byok' && (
             <form onSubmit={handleByokConnect} className="space-y-3.5">
               <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                <strong>Bring Your Own Key (BYOK):</strong> No platform password required. Enter
-                your own AWS SES IAM credentials to send through your own AWS account.
+                <strong>Bring Your Own Key (BYOK):</strong> No platform password required. Your
+                keys stay in your browser (frontend) and are never stored on the backend server.
               </div>
 
               <div>
@@ -293,6 +295,16 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
                   />
                 </div>
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={rememberInBrowser}
+                  onChange={(e) => setRememberInBrowser(e.target.checked)}
+                  className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                />
+                Remember my AWS key in this browser (localStorage)
+              </label>
 
               {error && (
                 <div className="flex items-center gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">

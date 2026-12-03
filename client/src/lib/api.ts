@@ -1,4 +1,5 @@
 import type {
+  AccessMode,
   AuthStatus,
   SesConfig,
   SesAccountStatus,
@@ -11,8 +12,105 @@ import type {
   EmailTag,
 } from '../types/ses';
 
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, { credentials: 'include', ...options });
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+
+const STORAGE_KEYS = {
+  platformToken: 'ses_platform_token',
+  mode: 'ses_active_mode',
+  byok: 'ses_byok_creds',
+};
+
+export interface FrontendByokCreds {
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+  defaultFrom?: string;
+}
+
+export function getStoredPlatformToken(): string {
+  return sessionStorage.getItem(STORAGE_KEYS.platformToken) || '';
+}
+
+export function setStoredPlatformToken(token: string) {
+  if (token) {
+    sessionStorage.setItem(STORAGE_KEYS.platformToken, token);
+  } else {
+    sessionStorage.removeItem(STORAGE_KEYS.platformToken);
+  }
+}
+
+export function getStoredMode(): AccessMode | null {
+  const val = sessionStorage.getItem(STORAGE_KEYS.mode);
+  if (val === 'platform' || val === 'byok' || val === 'simulation') return val;
+  return null;
+}
+
+export function setStoredMode(mode: AccessMode | null) {
+  if (mode) {
+    sessionStorage.setItem(STORAGE_KEYS.mode, mode);
+  } else {
+    sessionStorage.removeItem(STORAGE_KEYS.mode);
+  }
+}
+
+export function getStoredByokCreds(): FrontendByokCreds | null {
+  try {
+    const raw =
+      localStorage.getItem(STORAGE_KEYS.byok) || sessionStorage.getItem(STORAGE_KEYS.byok);
+    if (!raw) return null;
+    return JSON.parse(raw) as FrontendByokCreds;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredByokCreds(creds: FrontendByokCreds | null, rememberInBrowser = false) {
+  localStorage.removeItem(STORAGE_KEYS.byok);
+  sessionStorage.removeItem(STORAGE_KEYS.byok);
+  if (!creds) return;
+  const serialized = JSON.stringify(creds);
+  if (rememberInBrowser) {
+    localStorage.setItem(STORAGE_KEYS.byok, serialized);
+  } else {
+    sessionStorage.setItem(STORAGE_KEYS.byok, serialized);
+  }
+}
+
+function buildAuthAndByokHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = getStoredPlatformToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const mode = getStoredMode();
+  if (mode) {
+    headers['x-ses-mode'] = mode;
+  }
+  if (mode === 'byok') {
+    const byok = getStoredByokCreds();
+    if (byok?.accessKeyId && byok?.secretAccessKey) {
+      headers['x-aws-region'] = byok.region || 'us-east-1';
+      headers['x-aws-access-key-id'] = byok.accessKeyId;
+      headers['x-aws-secret-access-key'] = byok.secretAccessKey;
+      if (byok.sessionToken) headers['x-aws-session-token'] = byok.sessionToken;
+      if (byok.defaultFrom) headers['x-ses-default-from'] = byok.defaultFrom;
+    }
+  }
+  return headers;
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const mergedHeaders = {
+    ...buildAuthAndByokHeaders(),
+    ...((options?.headers as Record<string, string>) || {}),
+  };
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
+    ...options,
+    headers: mergedHeaders,
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
@@ -23,22 +121,34 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 export const api = {
   getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
 
-  login: (password: string) =>
-    request<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+  login: async (password: string) => {
+    const res = await request<{
+      ok: boolean;
+      authenticated: boolean;
+      activeMode?: AccessMode;
+      token?: string;
+    }>('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
-    }),
+    });
+    if (res.token) setStoredPlatformToken(res.token);
+    setStoredMode('platform');
+    return res;
+  },
 
-  logout: () =>
-    request<{ ok: boolean; authenticated: boolean }>('/api/auth/logout', {
+  logout: async () => {
+    setStoredPlatformToken('');
+    setStoredMode(null);
+    return request<{ ok: boolean; authenticated: boolean }>('/api/auth/logout', {
       method: 'POST',
-    }),
+    });
+  },
 
   getConfig: () => request<SesConfig>('/api/config'),
 
-  updateConfig: (body: {
-    mode?: 'platform' | 'byok' | 'simulation';
+  updateConfig: async (body: {
+    mode?: AccessMode;
     region?: string;
     accessKeyId?: string;
     secretAccessKey?: string;
@@ -46,12 +156,29 @@ export const api = {
     defaultFrom?: string;
     simulationMode?: boolean;
     saveToEnv?: boolean;
-  }) =>
-    request<SesConfig>('/api/config', {
+    rememberInBrowser?: boolean;
+  }) => {
+    if (body.mode) {
+      setStoredMode(body.mode);
+    }
+    if (body.mode === 'byok' && body.accessKeyId && body.secretAccessKey) {
+      setStoredByokCreds(
+        {
+          region: body.region || 'us-east-1',
+          accessKeyId: body.accessKeyId,
+          secretAccessKey: body.secretAccessKey,
+          sessionToken: body.sessionToken || '',
+          defaultFrom: body.defaultFrom || '',
+        },
+        Boolean(body.rememberInBrowser)
+      );
+    }
+    return request<SesConfig>('/api/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }),
+    });
+  },
 
   getAccount: () => request<SesAccountStatus>('/api/account'),
 

@@ -83,7 +83,7 @@ router.post('/auth/login', (req, res) => {
   setPlatformSessionCookie(res, token);
   const { session } = ensureUserSessionId(req, res);
   session.mode = 'platform';
-  return res.json({ ok: true, authenticated: true, activeMode: 'platform' });
+  return res.json({ ok: true, authenticated: true, activeMode: 'platform', token });
 });
 
 router.post('/auth/logout', (req, res) => {

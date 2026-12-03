@@ -9,7 +9,7 @@ import {
   Lock,
 } from 'lucide-react';
 import type { AccessMode, SesConfig } from '../types/ses';
-import { api } from '../lib/api';
+import { api, getStoredByokCreds } from '../lib/api';
 
 const AWS_SES_REGIONS = [
   { value: 'us-east-1', label: 'US East (N. Virginia) — us-east-1' },
@@ -34,15 +34,17 @@ interface SettingsModalProps {
 }
 
 export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) {
+  const savedByok = getStoredByokCreds();
   const [mode, setMode] = useState<AccessMode>(
     config.mode || (config.simulationMode ? 'simulation' : 'platform')
   );
-  const [region, setRegion] = useState(config.region || 'us-east-1');
-  const [accessKeyId, setAccessKeyId] = useState('');
-  const [secretAccessKey, setSecretAccessKey] = useState('');
-  const [sessionToken, setSessionToken] = useState('');
-  const [defaultFrom, setDefaultFrom] = useState(config.defaultFrom || '');
+  const [region, setRegion] = useState(savedByok?.region || config.region || 'us-east-1');
+  const [accessKeyId, setAccessKeyId] = useState(savedByok?.accessKeyId || '');
+  const [secretAccessKey, setSecretAccessKey] = useState(savedByok?.secretAccessKey || '');
+  const [sessionToken, setSessionToken] = useState(savedByok?.sessionToken || '');
+  const [defaultFrom, setDefaultFrom] = useState(savedByok?.defaultFrom || config.defaultFrom || '');
   const [platformPassword, setPlatformPassword] = useState('');
+  const [rememberInBrowser, setRememberInBrowser] = useState(false);
   const [saveToEnv, setSaveToEnv] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -71,6 +73,7 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
               ...(secretAccessKey.trim() ? { secretAccessKey: secretAccessKey.trim() } : {}),
               ...(sessionToken.trim() ? { sessionToken: sessionToken.trim() } : {}),
               defaultFrom,
+              rememberInBrowser,
             }
           : {}),
         ...(canEditPlatformKeys ? { saveToEnv } : {}),
@@ -200,8 +203,8 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
             <>
               {mode === 'byok' && (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                  <strong>Bring Your Own Key (BYOK):</strong> Credentials entered here are stored
-                  only for your browser session and never modify the server&apos;s platform keys.
+                  <strong>Bring Your Own Key (BYOK):</strong> Your AWS key is kept strictly in your
+                  browser (frontend) and never saved on the backend server.
                 </div>
               )}
 
@@ -276,6 +279,18 @@ export function SettingsModal({ config, onClose, onSaved }: SettingsModalProps) 
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
               </div>
+
+              {mode === 'byok' && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rememberInBrowser}
+                    onChange={(e) => setRememberInBrowser(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  Remember my AWS key in this browser (localStorage)
+                </label>
+              )}
 
               {canEditPlatformKeys && (
                 <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">

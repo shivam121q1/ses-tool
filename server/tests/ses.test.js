@@ -124,16 +124,35 @@ test('Platform AWS mode requires password while BYOK mode works with user own ke
       body: JSON.stringify({ password: 'super-secret-pass' }),
     });
     assert.equal(goodLogin.status, 200);
-    const cookies = goodLogin.headers.getSetCookie?.() || [goodLogin.headers.get('set-cookie')];
-    const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
+    const loginJson = await goodLogin.json();
+    assert.ok(loginJson.token);
 
+    // Bearer token + x-ses-mode: platform works cross-origin without cookies
     const cfgRes = await fetch(`${baseUrl}/config`, {
-      headers: { Cookie: cookieHeader },
+      headers: {
+        Authorization: `Bearer ${loginJson.token}`,
+        'x-ses-mode': 'platform',
+      },
     });
     assert.equal(cfgRes.status, 200);
     const cfgJson = await cfgRes.json();
     assert.equal(cfgJson.mode, 'platform');
     assert.equal(cfgJson.credentialsLocked, true);
+
+    // Stateless frontend-held BYOK headers work without platform password or cookies
+    const statelessByok = await fetch(`${baseUrl}/config`, {
+      headers: {
+        'x-ses-mode': 'byok',
+        'x-aws-region': 'eu-west-1',
+        'x-aws-access-key-id': 'AKIASTATELESS9999',
+        'x-aws-secret-access-key': 'stateless-secret',
+      },
+    });
+    assert.equal(statelessByok.status, 200);
+    const statelessJson = await statelessByok.json();
+    assert.equal(statelessJson.mode, 'byok');
+    assert.equal(statelessJson.region, 'eu-west-1');
+    assert.equal(statelessJson.hasCredentials, true);
   } finally {
     if (prevPassword === undefined) delete process.env.APP_ACCESS_PASSWORD;
     else process.env.APP_ACCESS_PASSWORD = prevPassword;

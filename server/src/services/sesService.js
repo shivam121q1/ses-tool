@@ -15,6 +15,7 @@ import {
   SendBulkEmailCommand,
 } from '@aws-sdk/client-sesv2';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -99,8 +100,39 @@ function maskKey(key) {
   return `${key.slice(0, 4)}••••${key.slice(-4)}`;
 }
 
+const byokClientCache = new Map();
+
+function getCachedByokClient(byok) {
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(
+      `${byok.region}|${byok.accessKeyId}|${byok.secretAccessKey}|${byok.sessionToken || ''}`
+    )
+    .digest('hex');
+
+  if (byokClientCache.has(fingerprint)) {
+    return byokClientCache.get(fingerprint);
+  }
+  const credentials = {
+    accessKeyId: byok.accessKeyId,
+    secretAccessKey: byok.secretAccessKey,
+  };
+  if (byok.sessionToken) credentials.sessionToken = byok.sessionToken;
+  const client = new SESv2Client({
+    region: byok.region || 'us-east-1',
+    credentials,
+  });
+  if (byokClientCache.size >= 50) {
+    const oldestKey = byokClientCache.keys().next().value;
+    byokClientCache.delete(oldestKey);
+  }
+  byokClientCache.set(fingerprint, client);
+  return client;
+}
+
 /**
  * Resolve effective execution context ('platform' | 'byok' | 'simulation') for a request.
+ * Supports stateless frontend-held BYOK headers as well as session cookies.
  */
 export function resolveContext(req) {
   const userSession = getExistingUserSession(req);
@@ -108,7 +140,35 @@ export function resolveContext(req) {
   const passwordReq = isPasswordRequired();
   const hasPlatformKeys = hasPlatformCredentials();
 
-  let mode = userSession?.mode;
+  const headerMode = String(req.headers['x-ses-mode'] || '').toLowerCase();
+  const headerByokKey = String(req.headers['x-aws-access-key-id'] || '').trim();
+  const headerByokSecret = String(req.headers['x-aws-secret-access-key'] || '').trim();
+  const headerByokRegion = String(req.headers['x-aws-region'] || '').trim();
+  const headerByokToken = String(req.headers['x-aws-session-token'] || '').trim();
+  const headerDefaultFrom = String(req.headers['x-ses-default-from'] || '').trim();
+
+  if (headerMode === 'byok' && headerByokKey && headerByokSecret) {
+    return {
+      mode: 'byok',
+      modeChosen: true,
+      platformAuthed,
+      passwordRequired: passwordReq,
+      byok: {
+        region: headerByokRegion || 'us-east-1',
+        accessKeyId: headerByokKey,
+        secretAccessKey: headerByokSecret,
+        sessionToken: headerByokToken,
+        defaultFrom: headerDefaultFrom,
+        client: null,
+      },
+    };
+  }
+
+  let mode =
+    headerMode === 'platform' || headerMode === 'byok' || headerMode === 'simulation'
+      ? headerMode
+      : userSession?.mode;
+
   if (!mode) {
     if (passwordReq) {
       mode = platformAuthed ? 'platform' : 'simulation';
@@ -119,7 +179,8 @@ export function resolveContext(req) {
 
   return {
     mode,
-    modeChosen: Boolean(userSession?.mode) || !passwordReq || platformAuthed,
+    modeChosen:
+      Boolean(headerMode) || Boolean(userSession?.mode) || !passwordReq || platformAuthed,
     platformAuthed,
     passwordRequired: passwordReq,
     byok: userSession?.byok || null,
@@ -150,15 +211,7 @@ function getClient(ctx) {
       throw err;
     }
     if (!byok.client) {
-      const credentials = {
-        accessKeyId: byok.accessKeyId,
-        secretAccessKey: byok.secretAccessKey,
-      };
-      if (byok.sessionToken) credentials.sessionToken = byok.sessionToken;
-      byok.client = new SESv2Client({
-        region: byok.region || 'us-east-1',
-        credentials,
-      });
+      byok.client = getCachedByokClient(byok);
     }
     return {
       client: byok.client,

@@ -106,7 +106,30 @@ npm test
 
 ---
 
-## 5. Folder Structure
+## 5. Deploying Frontend & Backend Separately (Vercel / Netlify + Render / Railway / VPS)
+
+This project separates **frontend config** and **backend secrets** cleanly:
+
+### Backend Deployment (`server/`)
+Deploy the `server/` folder (root directory: `server`, start command: `npm start`) and set environment variables from `server/.env.example`:
+- `PORT=4000`
+- `CORS_ORIGIN=https://your-frontend-domain.vercel.app` *(comma-separated if multiple)*
+- `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `SES_DEFAULT_FROM` *(your platform AWS SES keys — stays strictly on the backend)*
+- `APP_ACCESS_PASSWORD=your-platform-password` *(protects Platform AWS mode)*
+- `APP_AUTH_SECRET=long-random-secret`
+- `LOCK_AWS_CREDENTIALS=true`
+
+### Frontend Deployment (`client/`)
+Deploy the `client/` folder (root directory: `client`, build command: `npm run build`, output dir: `dist`) and set the frontend variable from `client/.env.example`:
+- `VITE_API_URL=https://your-backend-api.onrender.com`
+
+> **How Keys Are Separated:**
+> - Your **Platform AWS SES key + `APP_ACCESS_PASSWORD`** stay exclusively on the backend (`server/.env`) and are never sent to the frontend.
+> - Users choosing **Use My Own Key (BYOK)** keep **their own** AWS keys strictly in their browser (`sessionStorage` / optional `localStorage`) — never stored on the backend server.
+
+---
+
+## 6. Folder Structure
 
 ```text
 SES Tool/
