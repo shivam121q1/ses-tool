@@ -110,8 +110,13 @@ npm test
 
 This project separates **frontend config** and **backend secrets** cleanly:
 
-### Backend Deployment (`server/`)
-Deploy the `server/` folder (root directory: `server`, start command: `npm start`) and set environment variables from `server/.env.example`:
+### Backend Deployment (`server/` on Render / Railway / VPS)
+Deploy the `server/` folder with these settings:
+- **Root Directory:** `server`
+- **Build Command:** `npm install && npm run build`
+- **Start Command:** `npm start`
+
+Set environment variables from `server/.env.example`:
 - `PORT=4000`
 - `CORS_ORIGIN=https://your-frontend-domain.vercel.app` *(comma-separated if multiple)*
 - `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `SES_DEFAULT_FROM` *(your platform AWS SES keys — stays strictly on the backend)*
